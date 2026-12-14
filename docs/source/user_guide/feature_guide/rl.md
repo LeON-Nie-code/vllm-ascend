@@ -902,6 +902,148 @@ curl http://127.0.0.1:8000/inference/v1/generate \
 
 The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect the model's true probability for each forced token under the current inference configuration.
 
+## Compare Qwen3 rollout and trainer logprobs
+
+Use `examples/rl/compare_logprobs.py` to measure how vLLM and verl score
+the same response before a weight update. Run the stages sequentially on
+one NPU. Share the trace files and the same local BF16 checkpoint of
+`Qwen/Qwen3-8B` (revision `b968826d9c46dd6066d109eabc6255188de91218`)
+between environments. In each shell, set `RUN` to the same new absolute path
+outside the checkout. Copy only the script to avoid importing the checkout.
+
+### Capture the token IDs
+
+The reference run used one Atlas A2 (910B2, 64 GB), TP=1 and eager execution.
+The capture environment used Python 3.11, vLLM and vLLM-Ascend 0.23.0,
+CANN 9.1.0, PyTorch 2.10.0, torch_npu 2.10.0.post4 and Transformers 5.5.4.
+From the repository root, generate 12 tokens greedily for each of three prompts.
+
+```bash
+set -e
+mkdir "${RUN:?Set RUN to a new shared directory}"
+cp examples/rl/compare_logprobs.py "$RUN/"
+cd "$RUN"
+python compare_logprobs.py rollout /models/Qwen3-8B capture.json
+```
+
+### Prepare the replay environment
+
+All four replays used the same ARM64 build of vLLM 0.34.0 (`62d4bc3c7`),
+vLLM-Ascend `f50334171`, CANN 9.3.0.P253, Python 3.12, PyTorch 2.13.0,
+torch_npu 2.13.0.post1 and Transformers 5.19.0. The image digest was
+`quay.io/ascend/vllm-ascend@sha256:03b3e0c471826ba9f883cb49f22fb852d4651a27f7bd618a3be95f717a35c2a6`.
+
+The image included the [batch-invariant device operators](./batch_invariance.md).
+For this build, compile the [FA3](./flash_attention.md) extension with its
+pinned CATLASS submodule (`v1.3.1-notla`) and rebuild the 2.0.0 Python
+bindings without the tensor naming APIs removed in PyTorch 2.13.
+In the replay shell, build both extensions in a temporary directory.
+
+```bash
+set -e
+cd "${RUN:?}"
+export TORCH_USE_RTLD_GLOBAL=1
+work=$(mktemp -d)
+(
+    cd "$work"
+    git clone https://github.com/MinghuasLab/flash-attention-npu.git fa3
+    cd fa3
+    git checkout 429a64f2437ed332f513c7be409b272ea3a8d188
+    git submodule update --init csrc/catlass
+    FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_BUILD_VERSION=v3 python setup.py bdist_wheel
+    python -m pip install --no-deps --target "$work/ext" dist/*.whl
+
+    cd "$work"
+    curl -fsSL https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/vllm-ascend/batch_invariant-torch_ops_extension-2.0.0.zip -o ops.zip
+    echo '88c0a69d5a9487ccc54bc71ef4e3581756098f47d87188da52c299e792ab76c2  ops.zip' | sha256sum -c -
+    python -m zipfile -e ops.zip .
+    cd torch_ops_extension/batch_invariant_ops
+    sed -i.orig -E '/at::NoNamesGuard|at::namedinference::/d' csrc/npu_{mm,matmul}_batch_invariant.cpp
+    MAX_JOBS=4 USE_NINJA=1 PKG_VERSION=2.0.0 python setup.py bdist_wheel
+    python -m pip install --no-deps --target "$work/ext" dist/*.whl
+)
+export PYTHONPATH="$work/ext${PYTHONPATH:+:$PYTHONPATH}"
+python - <<'PY'
+import torch
+import torch_npu
+import vllm
+import vllm_ascend
+import batch_invariant_ops
+from flash_attn_npu_v3 import flash_attn_with_kvcache
+
+print(vllm.__version__, vllm.__file__)
+print(vllm_ascend.__version__, vllm_ascend.__file__)
+print(flash_attn_with_kvcache, torch.ops.batch_invariant_ops.npu_matmul_batch_invariant)
+PY
+```
+
+### Replay the same responses
+
+In the same shell, start a fresh process per configuration. The script clears
+`VLLM_BATCH_INVARIANT`, `HCCL_DETERMINISTIC` and `LCCL_DETERMINISTIC` before
+loading vLLM. The flags `--fa3` and `--batch-invariant` set
+`rl_config.enable_training_consistency` and `rl_config.enable_batch_invariant`,
+respectively.
+Each replay checks both prompt and response IDs, uses 128-token blocks
+and disables prefix caching and chunked prefill.
+
+```bash
+set -e
+cd "${RUN:?}"
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+replay() {
+    python compare_logprobs.py rollout /models/Qwen3-8B "$@" --replay-from capture.json
+}
+replay reference.json
+replay fa3.json --fa3
+replay batch.json --batch-invariant
+replay both.json --fa3 --batch-invariant
+```
+
+### Score the same IDs with verl
+
+Use the capture stack in a separate virtual environment with verl 0.10.0
+and NumPy 2.2.6. Keep the PyTorch, torch_npu and Transformers pins from
+capture. Isolate this environment because NumPy 2.2.6 conflicts with the
+capture image's triton-ascend 3.2.2 requirement of NumPy 1.26.4.
+
+FSDP2 runs one forward pass per sequence at temperature 1 to compare
+unscaled logprobs. The last prompt position predicts the first response
+token. The final position has no next token and is excluded.
+
+```bash
+set -e
+cd "${RUN:?}"
+for trace in reference.json fa3.json batch.json both.json; do
+    echo "$trace"
+    python -m torch.distributed.run --standalone --nproc-per-node=1 \
+        compare_logprobs.py trainer /models/Qwen3-8B "$trace"
+done
+```
+
+The JSON summary reports the mean and maximum absolute difference over
+36 response tokens. It also identifies the largest discrepancy by prompt
+and response position (both one-based), token ID and both logprobs.
+
+| Replay configuration | Mean absolute difference | Maximum absolute difference |
+| --- | ---: | ---: |
+| Both options off | 0.005655 | 0.030649 |
+| Batch invariance | 0.006518 | 0.099205 |
+| FA3 | 15.137314 | 24.349119 |
+| FA3 and batch invariance | 15.175515 | 24.417984 |
+
+With both options enabled, token 21718 at position 8 of the first response
+scored −24.419525 on replay and −0.001541 in verl despite identical token IDs.
+On this build, each K or V page held 131,072 elements, but adjacent pages
+started 262,144 elements apart. Passing contiguous K and V tensors to FA3 in
+a separate diagnostic run restored all 36 scores to the corresponding
+FA3-off values. This isolates the large discrepancy to the
+[KV page layout](https://github.com/vllm-project/vllm-ascend/issues/18769).
+
+With both options off, recomputing `log_softmax` in FP32 on the NPU from
+the same BF16 trainer logits reduced the maximum difference from 0.030649
+to 0.030586. The final scoring precision alone does not explain the residual.
+
 ## Configuration checklist
 
 | Setting | When to use it | Purpose |
